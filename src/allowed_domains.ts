@@ -48,7 +48,5 @@ export const ALLOWED_DOMAINS = [
     'sltechie.lk',
     'tecroot.lk',
     'mskcomputers.lk',
-    'redtech.lk',
-    'sense.lk',
     'pcpro.lk',
 ];
