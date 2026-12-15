@@ -30,6 +30,8 @@ import { extract_details_from_jsonld_schema } from './utils/json_ld_extraction_u
 import EventsManager, { CrawlerEventStatus } from './EventsManager/EventsManager';
 import KafkaEventsManager from './EventsManager/KafkaEventsManager';
 
+const MAX_CONSECUTIVE_REQUEST_ERRORS = 5;
+
 Configuration.set('systemInfoV2', true);
 Configuration.set('availableMemoryRatio', 0.8);
 Configuration.set('maxUsedCpuRatio', 0.8);
@@ -54,6 +56,8 @@ export default class Crawler {
 
     private readonly pageStorageConstructor = getPageStorageConstructor();
     private readonly backoffDomains: Map<string, Date> = new Map();
+    private consecutiveRequestErrors = 0;
+    private errorStopReason: string | undefined;
 
     private readonly crawlerLog = new Log({
         level: log.LEVELS.INFO,
@@ -191,7 +195,12 @@ export default class Crawler {
     }
 
     public async run() {
+        this.consecutiveRequestErrors = 0;
+        this.errorStopReason = undefined;
         await this.crawler.run();
+        if (this.errorStopReason) {
+            throw new Error(this.errorStopReason);
+        }
     }
 
     public async add(url: string) {
@@ -200,6 +209,10 @@ export default class Crawler {
 
     public stop(reason: string) {
         this.crawler.stop(reason);
+    }
+
+    public getErrorStopReason(): string | undefined {
+        return this.errorStopReason;
     }
 
     private async requestHandler({ request, page }: PlaywrightCrawlingContext): Promise<void> {
@@ -324,12 +337,23 @@ export default class Crawler {
                 logger.error(err, `Error pushing event for page: ${request.loadedUrl}`);
             });
 
+        if (!this.errorStopReason) {
+            this.consecutiveRequestErrors = 0;
+        }
         await this.addToQueue();
     }
 
     private async failedRequestHandler({ request }: PlaywrightCrawlingContext, error: unknown): Promise<void> {
         if (error instanceof AbortedRequestError) {
             return;
+        }
+
+        if (!request.skipNavigation && !this.errorStopReason) {
+            this.consecutiveRequestErrors++;
+            if (this.consecutiveRequestErrors >= MAX_CONSECUTIVE_REQUEST_ERRORS) {
+                this.errorStopReason = `Crawler stopped after ${MAX_CONSECUTIVE_REQUEST_ERRORS} consecutive request errors`;
+                this.stop(this.errorStopReason);
+            }
         }
 
         await this.addToQueue();
@@ -377,6 +401,8 @@ export default class Crawler {
     }
 
     private async addToQueue(): Promise<void> {
+        if (this.errorStopReason) return;
+
         const pending = this.crawler.requestQueue?.getPendingCount() || 999999;
         logger.debug(`Crawler request list size: ${pending}`);
         if (pending >= 5) return;
@@ -384,6 +410,7 @@ export default class Crawler {
         try {
             const messages = await Queue.getMessage();
             for (const message of messages) {
+                if (this.errorStopReason) break;
                 await this.add(message.url);
             }
         } catch (err) {

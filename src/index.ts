@@ -63,6 +63,11 @@ async function main() {
             logger.info(`Waiting 15s before exiting to allow for graceful shutdown...`);
             await new Promise((resolve) => setTimeout(resolve, 15000));
 
+            const errorStopReason = crawler.getErrorStopReason();
+            if (errorStopReason) {
+                throw new Error(errorStopReason);
+            }
+
             process.exit(0);
         }
         throw error;
