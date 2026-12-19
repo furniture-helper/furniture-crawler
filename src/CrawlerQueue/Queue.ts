@@ -14,6 +14,7 @@ export type QueueMessageResult = { type: 'messages'; messages: Message[] } | { t
 
 export class Queue {
     private static receiptHandles: Map<string, string> = new Map();
+    private static acceptedRequests = 0;
     private static client: SQSClient;
     private static sqsUrl: string = '';
     private static domainErrorDomains: Promise<Set<string>> | undefined;
@@ -27,6 +28,8 @@ export class Queue {
         this.sqsUrl = sqsUrl;
         this.client = new SQSClient({ region: process.env.AWS_DEFAULT_REGION ?? 'eu-west-1' });
         this.domainErrorDomains = undefined;
+        this.receiptHandles.clear();
+        this.acceptedRequests = 0;
     }
 
     private static async isDomainErrorRateBlocked(url: string): Promise<boolean> {
@@ -65,7 +68,6 @@ export class Queue {
                 if (await this.isDomainErrorRateBlocked(url)) {
                     logger.debug(`Domain for URL ${url} is in crawler domain error rates, skipping.`);
                     await this.deleteMessage(url);
-                    this.receiptHandles.delete(url);
                     continue;
                 }
 
@@ -93,7 +95,7 @@ export class Queue {
     }
 
     public static async getMessage(): Promise<QueueMessageResult> {
-        const remainingCapacity = getMaxRequestsPerCrawl() - this.receiptHandles.size;
+        const remainingCapacity = getMaxRequestsPerCrawl() - this.acceptedRequests;
         if (remainingCapacity <= 0) {
             return { type: 'limit' };
         }
@@ -119,21 +121,18 @@ export class Queue {
                 if (await this.isDomainErrorRateBlocked(url)) {
                     logger.debug(`Domain for URL ${url} is in crawler domain error rates, skipping.`);
                     await this.deleteMessage(url);
-                    this.receiptHandles.delete(url);
                     continue;
                 }
 
                 if (isBlacklistedUrl(url)) {
                     await DatabaseUpsertQueue.deleteFromDatabase(url);
                     await this.deleteMessage(url);
-                    this.receiptHandles.delete(url);
                     continue;
                 }
 
                 if (await DatabaseUpsertQueue.wasCrawledInLast(url, 60)) {
                     logger.debug(`URL ${url} was crawled in the last 60 hours, skipping.`);
                     await this.deleteMessage(url);
-                    this.receiptHandles.delete(url);
                     continue;
                 }
 
@@ -141,6 +140,7 @@ export class Queue {
                     url: message.Body,
                     receiptHandle: message.ReceiptHandle,
                 });
+                this.acceptedRequests += 1;
             }
         }
 
@@ -161,13 +161,14 @@ export class Queue {
             logger.warn(`Receipt Handle for ${url} not found.`);
             return;
         }
-        logger.debug(`Deleting message with receipt handle: ${receiptHandle}`);
+        logger.debug(`Sending SQS delete request for ${url}`);
         await this.client.send(
             new DeleteMessageCommand({
                 QueueUrl: this.sqsUrl,
                 ReceiptHandle: receiptHandle,
             }),
         );
-        logger.debug(`Deleted message with receiptHandle: ${receiptHandle}`);
+        this.receiptHandles.delete(url);
+        logger.debug(`Deleted SQS message for ${url}`);
     }
 }

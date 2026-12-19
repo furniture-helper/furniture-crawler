@@ -233,7 +233,7 @@ export default class Crawler {
         request.userData.startTime = startTime;
 
         if (request.userData?.isDownload) {
-            await this.removeFromQueueAndSetInactive(request.url);
+            await this.removeFromQueueAndSetInactive(request.url, request.userData.queueMessageDeleted);
             await this.eventsManager
                 .pushCrawlEvent(request.url, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'Download request')
                 .catch((err) => {
@@ -326,7 +326,9 @@ export default class Crawler {
         const storage = new this.pageStorageConstructor(request.loadedUrl, page);
         await storage.store();
 
-        await Queue.deleteMessage(request.url);
+        if (!request.userData?.queueMessageDeleted) {
+            await Queue.deleteMessage(request.url);
+        }
         logger.debug(`Completed processing for page: ${request.loadedUrl}`);
 
         await addNewUrls(request.loadedUrl, page).catch((err) => {
@@ -499,9 +501,11 @@ export default class Crawler {
         );
     }
 
-    private async removeFromQueueAndSetInactive(url: string): Promise<void> {
+    private async removeFromQueueAndSetInactive(url: string, queueMessageAlreadyDeleted = false): Promise<void> {
         await DatabaseUpsertQueue.setInactive(url);
-        await Queue.deleteMessage(url);
+        if (!queueMessageAlreadyDeleted) {
+            await Queue.deleteMessage(url);
+        }
     }
 
     private isInIgnoredDomain({ request }: PlaywrightCrawlingContext) {
