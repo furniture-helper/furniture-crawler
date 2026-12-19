@@ -67,6 +67,7 @@ export async function checkForRedirect({ page, request }: PlaywrightCrawlingCont
         logger.debug(`Redirect detected from ${originalUrl} to ${finalUrl}`);
         await DatabaseUpsertQueue.markAsCrawledRedirect(originalUrl);
         await Queue.deleteMessage(originalUrl);
+        request.userData = { ...(request.userData || {}), queueMessageDeleted: true };
         request.url = finalUrl;
         // Ensure the rest of the crawler logic sees the correct redirected URL
         (request as any).loadedUrl = finalUrl;
@@ -74,7 +75,6 @@ export async function checkForRedirect({ page, request }: PlaywrightCrawlingCont
         if (isBlacklistedUrl(finalUrl)) {
             logger.debug(`Blacklisted URL detected, skipping: ${finalUrl}`);
             await DatabaseUpsertQueue.deleteFromDatabase(finalUrl);
-            await Queue.deleteMessage(finalUrl);
             request.noRetry = true;
             request.userData = { ...(request.userData || {}), isDownload: true };
         }
