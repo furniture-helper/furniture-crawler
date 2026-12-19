@@ -3,6 +3,7 @@ import logger from '../Logger';
 import { getMaxRequestsPerCrawl } from '../config';
 import { isBlacklistedUrl } from '../utils/crawler_utils';
 import DatabaseUpsertQueue from '../db/DBUpsertQueue';
+import { getDomainFromUrl } from '../utils/url_utils';
 
 export type Message = {
     url: string;
@@ -15,6 +16,7 @@ export class Queue {
     private static receiptHandles: Map<string, string> = new Map();
     private static client: SQSClient;
     private static sqsUrl: string = '';
+    private static domainErrorDomains: Promise<Set<string>> | undefined;
 
     public static init() {
         const sqsUrl = process.env.SQS_QUEUE_URL;
@@ -24,6 +26,18 @@ export class Queue {
 
         this.sqsUrl = sqsUrl;
         this.client = new SQSClient({ region: process.env.AWS_DEFAULT_REGION ?? 'eu-west-1' });
+        this.domainErrorDomains = undefined;
+    }
+
+    private static async isDomainErrorRateBlocked(url: string): Promise<boolean> {
+        if (!this.domainErrorDomains) {
+            this.domainErrorDomains = DatabaseUpsertQueue.getCrawlerDomainErrorDomains().then(
+                (domains) => new Set(domains.map((domain) => domain.toLowerCase().replace(/^www\./, ''))),
+            );
+        }
+
+        const domains = await this.domainErrorDomains;
+        return domains.has(getDomainFromUrl(url));
     }
 
     public static async getMessages(): Promise<Message[]> {
@@ -48,6 +62,13 @@ export class Queue {
                 Queue.receiptHandles.set(message.Body, message.ReceiptHandle);
 
                 const url = message.Body;
+                if (await this.isDomainErrorRateBlocked(url)) {
+                    logger.debug(`Domain for URL ${url} is in crawler domain error rates, skipping.`);
+                    await this.deleteMessage(url);
+                    this.receiptHandles.delete(url);
+                    continue;
+                }
+
                 if (isBlacklistedUrl(url)) {
                     await DatabaseUpsertQueue.deleteFromDatabase(url);
                     await this.deleteMessage(url);
@@ -95,6 +116,13 @@ export class Queue {
                 Queue.receiptHandles.set(message.Body, message.ReceiptHandle);
 
                 const url = message.Body;
+                if (await this.isDomainErrorRateBlocked(url)) {
+                    logger.debug(`Domain for URL ${url} is in crawler domain error rates, skipping.`);
+                    await this.deleteMessage(url);
+                    this.receiptHandles.delete(url);
+                    continue;
+                }
+
                 if (isBlacklistedUrl(url)) {
                     await DatabaseUpsertQueue.deleteFromDatabase(url);
                     await this.deleteMessage(url);
