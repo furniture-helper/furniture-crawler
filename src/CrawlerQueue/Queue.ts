@@ -9,6 +9,8 @@ export type Message = {
     receiptHandle: string;
 };
 
+export type QueueMessageResult = { type: 'messages'; messages: Message[] } | { type: 'empty' } | { type: 'limit' };
+
 export class Queue {
     private static receiptHandles: Map<string, string> = new Map();
     private static client: SQSClient;
@@ -69,21 +71,22 @@ export class Queue {
         return result;
     }
 
-    public static async getMessage(): Promise<Message[]> {
-        if (this.receiptHandles.size >= getMaxRequestsPerCrawl() - 10) {
-            return [];
+    public static async getMessage(): Promise<QueueMessageResult> {
+        const remainingCapacity = getMaxRequestsPerCrawl() - this.receiptHandles.size;
+        if (remainingCapacity <= 0) {
+            return { type: 'limit' };
         }
 
         logger.debug('Getting messages from SQS queue');
         const messages = await this.client.send(
             new ReceiveMessageCommand({
                 QueueUrl: this.sqsUrl,
-                MaxNumberOfMessages: 10,
+                MaxNumberOfMessages: Math.min(10, remainingCapacity),
                 WaitTimeSeconds: 20,
             }),
         );
         if (!messages.Messages || messages.Messages.length === 0) {
-            throw new Error('No messages received from SQS');
+            return { type: 'empty' };
         }
 
         const result: Message[] = [];
@@ -119,7 +122,7 @@ export class Queue {
             return await this.getMessage();
         }
 
-        return result;
+        return { type: 'messages', messages: result };
     }
 
     public static async deleteMessage(url: string): Promise<void> {
