@@ -14,6 +14,7 @@ export interface EventData {
 export type CrawlEventData = EventData & {
     duration: number;
     status: CrawlerEventStatus;
+    source: string;
     error?: string | undefined;
 };
 
@@ -56,6 +57,7 @@ export default abstract class EventsManager {
             domain: getDomainFromUrl(url),
             duration: duration,
             status: status,
+            source: 'ecs_crawler',
             error: error,
         };
 
