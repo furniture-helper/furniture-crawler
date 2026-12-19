@@ -56,6 +56,11 @@ export default class Crawler {
 
     private readonly pageStorageConstructor = getPageStorageConstructor();
     private readonly backoffDomains: Map<string, Date> = new Map();
+    private readonly activeNavigations = new Map<
+        string,
+        Map<PlaywrightCrawlingContext['request'], PlaywrightCrawlingContext['page']>
+    >();
+    private readonly cancelledNavigationRequests = new WeakSet<PlaywrightCrawlingContext['request']>();
     private consecutiveNavigationTimeouts = 0;
     private errorStopReason: string | undefined;
 
@@ -148,11 +153,15 @@ export default class Crawler {
                     });
                 },
                 waitForDomContentLoaded.bind(instance),
+                instance.trackActiveNavigation.bind(instance),
                 // blockAds.bind(instance),
                 // blockIframes.bind(instance),
                 // blockUnnecessaryResources.bind(instance),
             ],
-            postNavigationHooks: [checkForRedirect.bind(instance)],
+            postNavigationHooks: [
+                checkForRedirect.bind(instance),
+                async ({ request }) => instance.removeActiveNavigation(request),
+            ],
             requestHandler: instance.requestHandler.bind(instance),
             failedRequestHandler: instance.failedRequestHandler.bind(instance),
             errorHandler: instance.errorHandler.bind(instance),
@@ -339,12 +348,18 @@ export default class Crawler {
     }
 
     private async failedRequestHandler({ request }: PlaywrightCrawlingContext, error: unknown): Promise<void> {
+        this.removeActiveNavigation(request);
+        if (this.cancelledNavigationRequests.has(request)) {
+            return;
+        }
+
         if (error instanceof AbortedRequestError) {
             return;
         }
 
+        const isNavigationTimeout = this.isNavigationTimeout(error);
         if (!request.skipNavigation && !this.errorStopReason) {
-            if (this.isNavigationTimeout(error)) {
+            if (isNavigationTimeout) {
                 this.consecutiveNavigationTimeouts++;
             } else {
                 this.consecutiveNavigationTimeouts = 0;
@@ -358,11 +373,13 @@ export default class Crawler {
 
         logger.error(error, `Request failed for ${request.url}`);
 
-        if (
-            this.isNavigationTimeout(error) ||
-            (error instanceof Error &&
-                (error.message.includes('received 429 status code') ||
-                    error.message.includes('received 403 status code')))
+        if (isNavigationTimeout) {
+            const domain = getDomainFromUrl(request.url);
+            this.backoffDomains.set(domain, new Date());
+            await this.cancelActiveNavigations(domain, request);
+        } else if (
+            error instanceof Error &&
+            (error.message.includes('received 429 status code') || error.message.includes('received 403 status code'))
         ) {
             const domain = getDomainFromUrl(request.url);
             this.backoffDomains.set(domain, new Date());
@@ -385,6 +402,11 @@ export default class Crawler {
     }
 
     private async errorHandler({ request }: PlaywrightCrawlingContext, error: unknown): Promise<void> {
+        this.removeActiveNavigation(request);
+        if (this.cancelledNavigationRequests.has(request)) {
+            return;
+        }
+
         if (error instanceof AbortedRequestError) {
             return;
         }
@@ -422,6 +444,59 @@ export default class Crawler {
     private isNavigationTimeout(error: unknown): boolean {
         if (!(error instanceof Error)) return false;
         return /navigation (?:timed out|timeout)|page\.goto: timeout \d+ms exceeded/i.test(error.message);
+    }
+
+    private trackActiveNavigation({ page, request }: PlaywrightCrawlingContext): void {
+        const domain = getDomainFromUrl(request.url);
+        let active = this.activeNavigations.get(domain);
+        if (!active) {
+            active = new Map();
+            this.activeNavigations.set(domain, active);
+        }
+        active.set(request, page);
+    }
+
+    private removeActiveNavigation(request: PlaywrightCrawlingContext['request']): void {
+        const domain = getDomainFromUrl(request.url);
+        const active = this.activeNavigations.get(domain);
+        if (!active) return;
+
+        active.delete(request);
+        if (active.size === 0) {
+            this.activeNavigations.delete(domain);
+        }
+    }
+
+    private async cancelActiveNavigations(
+        domain: string,
+        failedRequest: PlaywrightCrawlingContext['request'],
+    ): Promise<void> {
+        const active = this.activeNavigations.get(domain);
+        if (!active) return;
+
+        const toCancel = [...active.entries()].filter(([request]) => request !== failedRequest);
+        for (const [request] of toCancel) {
+            request.noRetry = true;
+            request.skipNavigation = true;
+            this.cancelledNavigationRequests.add(request);
+            active.delete(request);
+        }
+        if (active.size === 0) {
+            this.activeNavigations.delete(domain);
+        }
+        if (toCancel.length > 0) {
+            logger.info(`Cancelling ${toCancel.length} in-flight navigation(s) for ${domain} after timeout`);
+        }
+
+        await Promise.all(
+            toCancel.map(async ([request, page]) => {
+                try {
+                    await page.close();
+                } catch (error) {
+                    logger.error(error, `Error cancelling in-flight navigation for ${request.url}`);
+                }
+            }),
+        );
     }
 
     private async removeFromQueueAndSetInactive(url: string): Promise<void> {
