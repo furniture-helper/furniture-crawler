@@ -32,8 +32,20 @@ function normalizeUrlForComparison(url: string): string {
             pathname = '/';
         }
         parsed.pathname = pathname;
-        // Build a canonical string without fragment (hash is ignored by Playwright page.url())
-        return `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+        const search = parsed.search
+            .slice(1)
+            .split('&')
+            .filter((parameter) => {
+                const rawKey = parameter.split('=', 1)[0].replace(/\+/g, ' ');
+                try {
+                    return decodeURIComponent(rawKey) !== '__cf_chl_rt_tk';
+                } catch {
+                    return true;
+                }
+            })
+            .join('&');
+        // Build a canonical string without the Cloudflare challenge token or fragment.
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}${search ? `?${search}` : ''}`;
     } catch {
         // Fallback: simple trailing slash normalization
         return url.replace(/\/+$/, '');
@@ -66,6 +78,8 @@ export async function checkForRedirect({ page, request }: PlaywrightCrawlingCont
             request.noRetry = true;
             request.userData = { ...(request.userData || {}), isDownload: true };
         }
+    } else if (finalUrl !== originalUrl) {
+        (request as any).loadedUrl = originalUrl;
     }
 }
 

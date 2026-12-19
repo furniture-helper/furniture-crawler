@@ -119,9 +119,9 @@ export default class DatabaseUpsertQueue {
         try {
             logger.debug(`Executing mark as crawled query for URL: ${url}`);
             await dbClient.query(query, values);
-            logger.info(`Marked as crawled URL ${url} into database.`);
+            logger.info(`Marked as crawled redirect URL ${url} into database.`);
         } catch (err) {
-            logger.error(err, `Error marking as crawled URL ${url} into database.`);
+            logger.error(err, `Error marking as crawled redirect URL ${url} into database.`);
             throw err;
         } finally {
             logger.debug(`Releasing db connection for URL: ${url}`);
