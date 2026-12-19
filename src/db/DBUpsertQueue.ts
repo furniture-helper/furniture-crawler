@@ -76,6 +76,20 @@ export default class DatabaseUpsertQueue {
         }
     }
 
+    public static async getCrawlerDomainErrorDomains(): Promise<string[]> {
+        const query = 'SELECT domain FROM analytics.crawler_domain_error_rates';
+        const dbClient = await getPgClient();
+        try {
+            const result = await dbClient.query<{ domain: string }>(query);
+            return result.rows.map((row) => row.domain);
+        } catch (err) {
+            logger.error(err, 'Error fetching crawler domain error rates.');
+            throw err;
+        } finally {
+            dbClient.release();
+        }
+    }
+
     public static async setInactive(url: string): Promise<void> {
         this.checkedUrls.add(url);
         const query = `
