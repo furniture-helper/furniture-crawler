@@ -30,7 +30,7 @@ import { extract_details_from_jsonld_schema } from './utils/json_ld_extraction_u
 import EventsManager, { CrawlerEventStatus } from './EventsManager/EventsManager';
 import KafkaEventsManager from './EventsManager/KafkaEventsManager';
 
-const MAX_CONSECUTIVE_REQUEST_ERRORS = 5;
+const MAX_CONSECUTIVE_NAVIGATION_TIMEOUTS = 5;
 
 Configuration.set('systemInfoV2', true);
 Configuration.set('availableMemoryRatio', 0.8);
@@ -56,7 +56,7 @@ export default class Crawler {
 
     private readonly pageStorageConstructor = getPageStorageConstructor();
     private readonly backoffDomains: Map<string, Date> = new Map();
-    private consecutiveRequestErrors = 0;
+    private consecutiveNavigationTimeouts = 0;
     private errorStopReason: string | undefined;
 
     private readonly crawlerLog = new Log({
@@ -101,6 +101,10 @@ export default class Crawler {
 
         instance.crawler = new PlaywrightCrawler({
             ...instance.settings,
+            autoscaledPoolOptions: {
+                ...instance.settings.autoscaledPoolOptions,
+                isFinishedFunction: async () => instance.isQueueDrained(),
+            },
             log: instance.crawlerLog,
             preNavigationHooks: [
                 checkForBlackListedUrl.bind(instance),
@@ -195,7 +199,7 @@ export default class Crawler {
     }
 
     public async run() {
-        this.consecutiveRequestErrors = 0;
+        this.consecutiveNavigationTimeouts = 0;
         this.errorStopReason = undefined;
         await this.crawler.run();
         if (this.errorStopReason) {
@@ -221,7 +225,6 @@ export default class Crawler {
 
         if (request.userData?.isDownload) {
             await this.removeFromQueueAndSetInactive(request.url);
-            await this.addToQueue();
             await this.eventsManager
                 .pushCrawlEvent(request.url, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'Download request')
                 .catch((err) => {
@@ -231,7 +234,6 @@ export default class Crawler {
         }
 
         if (request.skipNavigation) {
-            await this.addToQueue();
             await this.eventsManager
                 .pushCrawlEvent(request.url, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'Skip navigation')
                 .catch((err) => {
@@ -243,7 +245,6 @@ export default class Crawler {
         if (!request.loadedUrl) {
             logger.error(`No loaded URL for request: ${request.url}`);
             await this.removeFromQueueAndSetInactive(request.url);
-            await this.addToQueue();
             await this.eventsManager
                 .pushCrawlEvent(request.url, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'No loaded URL')
                 .catch((err) => {
@@ -255,7 +256,6 @@ export default class Crawler {
         if (Number(request.userData?.statusCode) === 404) {
             logger.info(`Page ${request.loadedUrl} returned HTTP 404; marking it inactive.`);
             await this.removeFromQueueAndSetInactive(request.url);
-            await this.addToQueue();
             await this.eventsManager
                 .pushCrawlEvent(request.loadedUrl, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'HTTP 404')
                 .catch((err) => {
@@ -267,7 +267,6 @@ export default class Crawler {
         if (Number(request.userData?.statusCode) === 404) {
             logger.info(`Page ${request.loadedUrl} returned HTTP 404; marking it inactive.`);
             await this.removeFromQueueAndSetInactive(request.url);
-            await this.addToQueue();
             return;
         }
 
@@ -292,7 +291,6 @@ export default class Crawler {
         if (await isUselessPage(request.loadedUrl, page)) {
             logger.debug(`Skipping useless page: ${request.loadedUrl}`);
             await this.removeFromQueueAndSetInactive(request.url);
-            await this.addToQueue();
             await this.eventsManager
                 .pushCrawlEvent(request.loadedUrl, Date.now() - startTime, CrawlerEventStatus.FAILURE, 'Useless page')
                 .catch((err) => {
@@ -337,10 +335,7 @@ export default class Crawler {
                 logger.error(err, `Error pushing event for page: ${request.loadedUrl}`);
             });
 
-        if (!this.errorStopReason) {
-            this.consecutiveRequestErrors = 0;
-        }
-        await this.addToQueue();
+        this.consecutiveNavigationTimeouts = 0;
     }
 
     private async failedRequestHandler({ request }: PlaywrightCrawlingContext, error: unknown): Promise<void> {
@@ -349,19 +344,25 @@ export default class Crawler {
         }
 
         if (!request.skipNavigation && !this.errorStopReason) {
-            this.consecutiveRequestErrors++;
-            if (this.consecutiveRequestErrors >= MAX_CONSECUTIVE_REQUEST_ERRORS) {
-                this.errorStopReason = `Crawler stopped after ${MAX_CONSECUTIVE_REQUEST_ERRORS} consecutive request errors`;
+            if (this.isNavigationTimeout(error)) {
+                this.consecutiveNavigationTimeouts++;
+            } else {
+                this.consecutiveNavigationTimeouts = 0;
+            }
+
+            if (this.consecutiveNavigationTimeouts >= MAX_CONSECUTIVE_NAVIGATION_TIMEOUTS) {
+                this.errorStopReason = `Crawler stopped after ${MAX_CONSECUTIVE_NAVIGATION_TIMEOUTS} consecutive navigation timeouts`;
                 this.stop(this.errorStopReason);
             }
         }
 
-        await this.addToQueue();
         logger.error(error, `Request failed for ${request.url}`);
 
         if (
-            error instanceof Error &&
-            (error.message.includes('received 429 status code') || error.message.includes('received 403 status code'))
+            this.isNavigationTimeout(error) ||
+            (error instanceof Error &&
+                (error.message.includes('received 429 status code') ||
+                    error.message.includes('received 403 status code')))
         ) {
             const domain = getDomainFromUrl(request.url);
             this.backoffDomains.set(domain, new Date());
@@ -388,8 +389,6 @@ export default class Crawler {
             return;
         }
 
-        await this.addToQueue();
-
         if (
             error instanceof Error &&
             (error.message.includes('received 429 status code') || error.message.includes('received 403 status code'))
@@ -400,26 +399,29 @@ export default class Crawler {
         }
     }
 
-    private async addToQueue(): Promise<void> {
-        if (this.errorStopReason) return;
-
-        const pending = this.crawler.requestQueue?.getPendingCount() || 999999;
-        logger.debug(`Crawler request list size: ${pending}`);
-        if (pending >= 5) return;
-
-        try {
-            const messages = await Queue.getMessage();
-            for (const message of messages) {
-                if (this.errorStopReason) break;
-                await this.add(message.url);
-            }
-        } catch (err) {
-            if (err instanceof Error && err.message === 'No messages received from SQS') {
-                logger.info('No messages in the queue to add.');
-            } else {
-                logger.error(err, 'Error adding new URL from queue');
-            }
+    private async isQueueDrained(): Promise<boolean> {
+        const result = await Queue.getMessage();
+        if (result.type === 'empty') {
+            logger.info('No messages left in SQS queue; exiting.');
+            return true;
         }
+
+        if (result.type === 'limit') {
+            logger.info('Maximum crawl request limit reached; exiting.');
+            return true;
+        }
+
+        for (const message of result.messages) {
+            logger.debug(`Adding URL from queue: ${message.url}`);
+            await this.add(message.url);
+        }
+
+        return false;
+    }
+
+    private isNavigationTimeout(error: unknown): boolean {
+        if (!(error instanceof Error)) return false;
+        return /navigation (?:timed out|timeout)|page\.goto: timeout \d+ms exceeded/i.test(error.message);
     }
 
     private async removeFromQueueAndSetInactive(url: string): Promise<void> {
@@ -431,7 +433,7 @@ export default class Crawler {
         const domain = getDomainFromUrl(request.url);
         if (this.backoffDomains.has(domain)) {
             const backOffStart = this.backoffDomains.get(domain)!;
-            const backOffDuration = 60 * 1000; // 1 minute backoff
+            const backOffDuration = 300 * 1000; // 5 minute backoff
             const timeSinceBackoff = Date.now() - backOffStart.getTime();
             if (timeSinceBackoff < backOffDuration) {
                 logger.info(

@@ -24,26 +24,8 @@ async function main() {
     logger.info(`Initializing queue...`);
     Queue.init();
 
-    let totalRequestsQueued = 0;
-    const messages = await Queue.getMessage();
-    if (messages.length === 0) {
-        logger.info('No messages left in queue... Exiting.');
-    }
-
-    for (const message of messages) {
-        logger.debug(`Adding URL from queue: ${message.url}`);
-        try {
-            await crawler.add(message.url);
-            totalRequestsQueued += 1;
-        } catch (err) {
-            logger.error(
-                `Error Adding URL ${message.url}: ${err instanceof Error ? err.stack || err.message : String(err)}`,
-            );
-        }
-    }
-
     try {
-        logger.info(`Starting crawler with ${totalRequestsQueued} URLs in queue`);
+        logger.info('Starting crawler and probing the SQS queue');
         // await crawler.add('https://techzone.lk/product/armaggeddon-raven-v-rgb-wired-gaming-mouse/?s');
         await timeout(crawler.run(), timeOutDuration);
 
