@@ -51,4 +51,6 @@ export const ALLOWED_DOMAINS = [
     'pcpro.lk',
     'redtech.lk',
     'sense.lk',
+    'viana.lk',
+    'britishcosmetics.lk',
 ];
