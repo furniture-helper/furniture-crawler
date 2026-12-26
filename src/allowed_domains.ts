@@ -52,5 +52,5 @@ export const ALLOWED_DOMAINS = [
     'redtech.lk',
     'sense.lk',
     'viana.lk',
-    'britishcosmetics.lk',
+    'britishcosmetics.com',
 ];
