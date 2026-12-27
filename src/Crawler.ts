@@ -512,7 +512,7 @@ export default class Crawler {
         const domain = getDomainFromUrl(request.url);
         if (this.backoffDomains.has(domain)) {
             const backOffStart = this.backoffDomains.get(domain)!;
-            const backOffDuration = 300 * 1000; // 5 minute backoff
+            const backOffDuration = 60 * 1000; // 1 minute backoff
             const timeSinceBackoff = Date.now() - backOffStart.getTime();
             if (timeSinceBackoff < backOffDuration) {
                 logger.info(

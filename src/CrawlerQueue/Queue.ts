@@ -13,11 +13,14 @@ export type Message = {
 export type QueueMessageResult = { type: 'messages'; messages: Message[] } | { type: 'empty' } | { type: 'limit' };
 
 export class Queue {
+    private static readonly DOMAIN_ERROR_CACHE_TTL_MS = 5 * 60 * 1000;
     private static receiptHandles: Map<string, string> = new Map();
     private static acceptedRequests = 0;
     private static client: SQSClient;
     private static sqsUrl: string = '';
-    private static domainErrorDomains: Promise<Set<string>> | undefined;
+    private static domainErrorDomains:
+        | { promise: Promise<Set<string>>; expiresAt: number | undefined }
+        | undefined;
 
     public static init() {
         const sqsUrl = process.env.SQS_QUEUE_URL;
@@ -33,13 +36,34 @@ export class Queue {
     }
 
     private static async isDomainErrorRateBlocked(url: string): Promise<boolean> {
-        if (!this.domainErrorDomains) {
-            this.domainErrorDomains = DatabaseUpsertQueue.getCrawlerDomainErrorDomains().then(
-                (domains) => new Set(domains.map((domain) => domain.toLowerCase().replace(/^www\./, ''))),
-            );
+        if (
+            !this.domainErrorDomains ||
+            (this.domainErrorDomains.expiresAt !== undefined && Date.now() >= this.domainErrorDomains.expiresAt)
+        ) {
+            const cache = {
+                promise: Promise.resolve(new Set<string>()),
+                expiresAt: undefined as number | undefined,
+            };
+            cache.promise = DatabaseUpsertQueue.getCrawlerDomainErrorDomains()
+                .then((domains) => {
+                    const normalizedDomains = new Set(
+                        domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
+                    );
+                    if (this.domainErrorDomains === cache) {
+                        cache.expiresAt = Date.now() + this.DOMAIN_ERROR_CACHE_TTL_MS;
+                    }
+                    return normalizedDomains;
+                })
+                .catch((error) => {
+                    if (this.domainErrorDomains === cache) {
+                        this.domainErrorDomains = undefined;
+                    }
+                    throw error;
+                });
+            this.domainErrorDomains = cache;
         }
 
-        const domains = await this.domainErrorDomains;
+        const domains = await this.domainErrorDomains.promise;
         return domains.has(getDomainFromUrl(url));
     }
 
